@@ -1,0 +1,78 @@
+# RelayOps full stack: PostgreSQL+pgvector, Redis, FastAPI API, React console (nginx).
+# Secrets are read from .env (gitignored). Create it with: ./scripts/bootstrap-env.sh
+name: relayops
+
+x-required: &required
+  RELAYOPS_SECRET_KEY: ${RELAYOPS_SECRET_KEY:?Run ./scripts/bootstrap-env.sh to create .env}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: relayops
+      POSTGRES_USER: relayops
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/bootstrap-env.sh to create .env}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relayops -d relayops"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?Run ./scripts/bootstrap-env.sh to create .env}", "--appendonly", "yes"]
+    volumes: [redisdata:/data]
+    ports: ["127.0.0.1:${REDIS_HOST_PORT:-6380}:6379"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    restart: unless-stopped
+
+  api:
+    build: ./backend
+    environment:
+      <<: *required
+      RELAYOPS_ENVIRONMENT: ${RELAYOPS_ENVIRONMENT:-development}
+      RELAYOPS_DATABASE_URL: postgresql+asyncpg://relayops:${POSTGRES_PASSWORD}@postgres:5432/relayops
+      RELAYOPS_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      RELAYOPS_AUTO_CREATE_SCHEMA: "false"
+      RELAYOPS_SEED_DEMO_DATA: ${RELAYOPS_SEED_DEMO_DATA:-true}
+      RELAYOPS_LLM_MODE: ${RELAYOPS_LLM_MODE:-auto}
+      RELAYOPS_OPENAI_API_KEY: ${RELAYOPS_OPENAI_API_KEY:-}
+      RELAYOPS_ANTHROPIC_API_KEY: ${RELAYOPS_ANTHROPIC_API_KEY:-}
+      RELAYOPS_CORS_ORIGINS: ${RELAYOPS_CORS_ORIGINS:-http://localhost:8080}
+      RELAYOPS_LOG_JSON: "true"
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    ports: ["127.0.0.1:${API_HOST_PORT:-8000}:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/health/ready', timeout=3).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 40s
+      retries: 6
+    restart: unless-stopped
+
+  web:
+    build: ./frontend
+    depends_on:
+      api: {condition: service_healthy}
+    ports: ["127.0.0.1:${WEB_HOST_PORT:-8080}:8080"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
